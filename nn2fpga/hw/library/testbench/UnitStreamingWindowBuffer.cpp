@@ -1,14 +1,27 @@
+#ifdef NN2FPGA_CATAPULT
+#include "catapult/StreamingPad.hpp"
+#include "catapult/StreamingWindowSelector.hpp"
+#include <ac_channel.h>
+#include <mc_scverify.h>
+template <typename T> using TestStream = ac_channel<T>;
+#else
 #include "vitis/StreamingPad.hpp"
 #include "vitis/StreamingWindowSelector.hpp"
 #include "ap_axi_sdata.h"
 #include "ap_int.h"
 #include "hls_stream.h"
+template <typename T> using TestStream = hls::stream<T>;
+#endif
 #include "test_config.hpp"
+#ifndef NN2FPGA_CATAPULT
 #include "vitis/utils/CSDFG_utils.hpp"
+#endif
 #include <array>
 #include <cassert>
 #include <iostream>
+#ifndef NN2FPGA_CATAPULT
 #include <unordered_map>
+#endif
 
 static constexpr size_t OUT_HEIGHT =
     1 + (test_config::IN_HEIGHT + test_config::PAD_T + test_config::PAD_B -
@@ -21,12 +34,22 @@ static constexpr size_t OUT_WIDTH =
 static constexpr size_t FW_EXPAND =
     test_config::FW + (test_config::W_PAR - 1) * test_config::STRIDE_W;
 
+#ifdef NN2FPGA_CATAPULT
+#pragma hls_design top
+#endif
 void wrap_run(
-    hls::stream<test_config::TWord> i_data[test_config::W_PAR],
-    hls::stream<test_config::TWord> o_data[test_config::FH * FW_EXPAND]) {
+    TestStream<test_config::TWord> i_data[test_config::W_PAR],
+    TestStream<test_config::TWord> o_data[test_config::FH * FW_EXPAND]) {
+#ifndef NN2FPGA_CATAPULT
 #pragma HLS DATAFLOW
-  hls::stream<test_config::TWord> buffer_stream[14];
-  hls::stream<test_config::TWord> pre_pad[18];
+#endif
+#ifdef NN2FPGA_CATAPULT
+  static TestStream<test_config::TWord> buffer_stream[14];
+  static TestStream<test_config::TWord> pre_pad[18];
+#else
+  TestStream<test_config::TWord> buffer_stream[14];
+  TestStream<test_config::TWord> pre_pad[18];
+#endif
 
   StreamingWindowSelector<
       test_config::TWord, test_config::IN_HEIGHT, test_config::IN_WIDTH,
@@ -225,12 +248,33 @@ void wrap_run(
                test_config::PAD_L, test_config::PAD_B, test_config::PAD_R,
                test_config::W_PAR, test_config::CH_PAR>
       pad;
+#ifdef NN2FPGA_CATAPULT
+  pad.run<0, 0, 18>(pre_pad[0], o_data[0]);
+  pad.run<0, 1, 19>(pre_pad[1], o_data[1]);
+  pad.run<0, 2, 20>(pre_pad[2], o_data[2]);
+  pad.run<0, 3, 21>(pre_pad[3], o_data[3]);
+  pad.run<0, 4, 22>(pre_pad[4], o_data[4]);
+  pad.run<0, 5, 23>(pre_pad[5], o_data[5]);
+  pad.run<1, 0, 24>(pre_pad[6], o_data[6]);
+  pad.run<1, 1, 25>(pre_pad[7], o_data[7]);
+  pad.run<1, 2, 26>(pre_pad[8], o_data[8]);
+  pad.run<1, 3, 27>(pre_pad[9], o_data[9]);
+  pad.run<1, 4, 28>(pre_pad[10], o_data[10]);
+  pad.run<1, 5, 29>(pre_pad[11], o_data[11]);
+  pad.run<2, 0, 30>(pre_pad[12], o_data[12]);
+  pad.run<2, 1, 31>(pre_pad[13], o_data[13]);
+  pad.run<2, 2, 32>(pre_pad[14], o_data[14]);
+  pad.run<2, 3, 33>(pre_pad[15], o_data[15]);
+  pad.run<2, 4, 34>(pre_pad[16], o_data[16]);
+  pad.run<2, 5, 35>(pre_pad[17], o_data[17]);
+#else
   pad.run<18>(pre_pad, o_data);
+#endif
 }
 
 bool test_run() {
-  hls::stream<test_config::TWord> in_stream[test_config::W_PAR];
-  hls::stream<test_config::TWord> out_stream[test_config::FH * FW_EXPAND];
+  TestStream<test_config::TWord> in_stream[test_config::W_PAR];
+  TestStream<test_config::TWord> out_stream[test_config::FH * FW_EXPAND];
 
   // Fill input streams with test data
   for (size_t i = 0; i < test_config::IN_HEIGHT; i++) {
@@ -252,7 +296,11 @@ bool test_run() {
   }
 
     // Run the operator
+#ifdef NN2FPGA_CATAPULT
+  CCS_DESIGN(wrap_run)(in_stream, out_stream);
+#else
   wrap_run(in_stream, out_stream);
+#endif
 
   // Check output
   bool flag = true;
@@ -321,6 +369,7 @@ bool test_run() {
   return flag;
 }
 
+#ifndef NN2FPGA_CATAPULT
 bool test_step() {
 
   static constexpr size_t expectedII =
@@ -650,18 +699,25 @@ bool test_step() {
             << std::endl;
   return flag;
 }
+#endif
 
+#ifdef NN2FPGA_CATAPULT
+CCS_MAIN(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
 
   bool all_passed = true;
 
   all_passed &= test_run();
 
+#ifndef NN2FPGA_CATAPULT
   // Testing the pipeline with csim only, as it is only relevant for fifo depth
   // estimations
   if (argc > 1 && std::string(argv[1]) == "csim") {
     all_passed &= test_step();
   }
+#endif
 
   if (!all_passed) {
     std::cout << "Failed." << std::endl;
@@ -669,5 +725,9 @@ int main(int argc, char **argv) {
     std::cout << "Passed." << std::endl;
   }
 
+#ifdef NN2FPGA_CATAPULT
+  CCS_RETURN(all_passed ? 0 : 1);
+#else
   return all_passed ? 0 : 1;
+#endif
 }

@@ -7,9 +7,9 @@ from nn2fpga.compiler.core.tensor_fifo import TensorFifo
 from nn2fpga.compiler.custom_op.hlskernel import HLSKernel
 from nn2fpga.compiler.custom_op.op_base import NN2FPGAOp
 from nn2fpga.compiler.utils.codegen_utils import (
+    HLSCodegen,
     cpp_function,
     cpp_object,
-    get_word_type,
 )
 import logging
 logger = logging.getLogger(__name__)
@@ -116,6 +116,7 @@ class StreamingLineBuffer(NN2FPGAOp):
 
         hls_kernels = []
         fifos = {}
+        codegen = HLSCodegen.from_model(model)
         output_type = require_tensor_type(model, self.onnx_node.output[0])
         output_layout = require_tensor_layout(model, self.onnx_node.output[0])
         output_shape = self.require_4d_output_shape(model, 0, output_layout)
@@ -133,7 +134,9 @@ class StreamingLineBuffer(NN2FPGAOp):
             for i in range(FH * FW_EXTENDED):
                 fifos[f"{output_name}_{i}_"] = TensorFifo(
                     depth=0,
-                    hls_type=f"{get_word_type(output_type, self.get_nodeattr('out_word_array'))}",
+                    hls_type=codegen.word_type(
+                        output_type, self.get_nodeattr("out_word_array")
+                    ),
                     n_array=FH * FW_EXTENDED,
                 )
             output_name = f"{self.onnx_node.output[0]}_prepad_stream"
@@ -141,7 +144,9 @@ class StreamingLineBuffer(NN2FPGAOp):
         for i in range(FH * FW_EXTENDED):
             fifos[f"{output_name}_{i}_"] = TensorFifo(
                 depth=0,
-                hls_type=f"{get_word_type(output_type, self.get_nodeattr('out_word_array'))}",
+                hls_type=codegen.word_type(
+                    output_type, self.get_nodeattr("out_word_array")
+                ),
                 n_array=FH * FW_EXTENDED,
             )
 
@@ -186,14 +191,14 @@ class StreamingLineBuffer(NN2FPGAOp):
                     pixel_input_name.append(f"{self.onnx_node.name}_buffer_stream_{buffer_index}_")
                 function_args.add((
                     "i_data",
-                    "hls::stream<TWord>",
+                    codegen.channel_type("TWord"),
                 ))
 
                 # Determine the output stream for this pixel.
                 pixel_output_name = [f"{output_name}_{(FH * FW_EXTENDED) - pixel_index - 1}_"]
                 function_args.add((
                     "o_data",
-                    "hls::stream<TWord>",
+                    codegen.channel_type("TWord"),
                 ))
 
                 # Determine the output shift stream for this pixel.
@@ -218,7 +223,9 @@ class StreamingLineBuffer(NN2FPGAOp):
                     # logger.info(f"Pixel {pixel_index} ({pixel_h},{pixel_w}) shift distance to pixel {next_pixel_index} ({next_pixel_index_h},{next_pixel_index_w}): {distance}")
                     fifos[f"{self.onnx_node.name}_buffer_stream_{pixel_index}_"] = TensorFifo(
                         depth=distance + 1,
-                        hls_type=f"{get_word_type(output_type, self.get_nodeattr('in_word_array'))}",
+                        hls_type=codegen.word_type(
+                            output_type, self.get_nodeattr("in_word_array")
+                        ),
                         n_array=FH * FW_EXTENDED - self.get_nodeattr("width_unroll"),
                     )
 
@@ -226,7 +233,7 @@ class StreamingLineBuffer(NN2FPGAOp):
                     pixel_output_name.append(f"{self.onnx_node.name}_buffer_stream_{next_pixel_index}_")
                     function_args.add((
                         "o_shift_data",
-                        "hls::stream<TWord>",
+                        codegen.channel_type("TWord"),
                     ))
 
                 # Create run call
@@ -252,7 +259,12 @@ class StreamingLineBuffer(NN2FPGAOp):
                     f"StreamingWindowSelector",
                     f"{self.onnx_node.name}_pixel_{pixel_index}",
                     template_args=[
-                        (f"{get_word_type(output_type, self.get_nodeattr('in_word_array'))}", "TWord"),
+                        (
+                            codegen.word_type(
+                                output_type, self.get_nodeattr("in_word_array")
+                            ),
+                            "TWord",
+                        ),
                         (output_shape[-3], "IN_HEIGHT"),
                         (output_shape[-2], "IN_WIDTH"),
                         (output_shape[-1], "IN_CH"),
@@ -287,7 +299,7 @@ class StreamingLineBuffer(NN2FPGAOp):
                             model
                         ),
                         hls_run_call=run_call,
-                        hls_step_call=step_call,
+                        hls_step_call=step_call if codegen.supports_step_calls else "",
                         hls_object_declaration=WindowSelector.generate_declaration(),
                     )
                 )
@@ -306,78 +318,112 @@ class StreamingLineBuffer(NN2FPGAOp):
                 f"{self.__get_stream_name(self.onnx_node.output[0])}_{i}_"
                 for i in range(FH * FW_EXTENDED)
             ]
+            pad_template_args = [
+                (
+                    codegen.word_type(
+                        output_type, self.get_nodeattr("in_word_array")
+                    ),
+                    "TWord",
+                ),
+                (codegen.scalar_type(output_type), "TData"),
+                (output_shape[-3], "IN_HEIGHT"),
+                (output_shape[-2], "IN_WIDTH"),
+                (output_shape[-1], "IN_CH"),
+                (self.get_nodeattr("kernel_shape")[0], "FH"),
+                (self.get_nodeattr("kernel_shape")[1], "FW"),
+                (self.get_nodeattr("strides")[0], "STRIDE_H"),
+                (self.get_nodeattr("strides")[1], "STRIDE_W"),
+                (self.get_nodeattr("dilation")[0], "DILATION_H"),
+                (self.get_nodeattr("dilation")[1], "DILATION_W"),
+                (self.get_nodeattr("pads")[0], "PAD_T"),
+                (self.get_nodeattr("pads")[1], "PAD_L"),
+                (self.get_nodeattr("pads")[2], "PAD_B"),
+                (self.get_nodeattr("pads")[3], "PAD_R"),
+                (self.get_nodeattr("width_unroll"), "W_PAR"),
+                (self.get_nodeattr("channel_unroll"), "CH_PAR"),
+                (
+                    self.__get_pad_value(
+                        self.get_nodeattr("pad_value"), output_type
+                    ),
+                    "PAD_VALUE",
+                ),
+            ]
             function_args = (
-                ("i_data", "hls::stream<TWord>"),
-                ("o_data", "hls::stream<TWord>"),
+                ("i_data", codegen.channel_type("TWord")),
+                ("o_data", codegen.channel_type("TWord")),
             )
 
-            run = cpp_function(
-                name=f"{self.onnx_node.name}_pad.run",
-                return_type="void",
-                arguments=function_args,
-            )
-            run_call = run.generate_call([hls_tag], input_name, output_name)
-
-            step = cpp_function(
-                name=f"{self.onnx_node.name}_pad.step",
-                return_type="ActorStatus",
-                arguments=function_args,
-            )
-            step_call = step.generate_call(
-                [],
-                input_name,
-                output_name
-            )
-
-            Pad = cpp_object(
-                f"StreamingPad",
-                f"{self.onnx_node.name}_pad",
-                template_args=[
-                    (
-                        f"{get_word_type(output_type, self.get_nodeattr('in_word_array'))}",
-                        "TWord",
-                    ),
-                    (f"{output_type.get_hls_data_type()}", "TData"),
-                    (output_shape[-3], "IN_HEIGHT"),
-                    (output_shape[-2], "IN_WIDTH"),
-                    (output_shape[-1], "IN_CH"),
-                    (self.get_nodeattr("kernel_shape")[0], "FH"),
-                    (self.get_nodeattr("kernel_shape")[1], "FW"),
-                    (self.get_nodeattr("strides")[0], "STRIDE_H"),
-                    (self.get_nodeattr("strides")[1], "STRIDE_W"),
-                    (self.get_nodeattr("dilation")[0], "DILATION_H"),
-                    (self.get_nodeattr("dilation")[1], "DILATION_W"),
-                    (self.get_nodeattr("pads")[0], "PAD_T"),
-                    (self.get_nodeattr("pads")[1], "PAD_L"),
-                    (self.get_nodeattr("pads")[2], "PAD_B"),
-                    (self.get_nodeattr("pads")[3], "PAD_R"),
-                    (self.get_nodeattr("width_unroll"), "W_PAR"),
-                    (self.get_nodeattr("channel_unroll"), "CH_PAR"),
-                    (
-                        self.__get_pad_value(
-                            self.get_nodeattr("pad_value"), output_type
-                        ),
-                        "PAD_VALUE",
-                    ),
-                ],
-            )
-
-            hls_kernels.append(
-                HLSKernel.make_node(
-                    inputs=input_names,
-                    outputs=output_names,
-                    name=f"{self.onnx_node.name}_pad_hls",
-                    domain="nn2fpga.compiler.custom_op",
-                    original_op_type="StreamingPad",
-                    hls_object_name=f"{self.onnx_node.name}_pad",
-                    hls_tag=hls_tag,
-                    hls_variable_declarations=self.__get_variable_declaration(model),
-                    hls_run_call=run_call,
-                    hls_step_call=step_call,
-                    hls_object_declaration=Pad.generate_declaration()
+            if codegen.backend == "catapult":
+                for pixel_index, (input_stream, output_stream) in enumerate(
+                    zip(input_names, output_names)
+                ):
+                    pos_h, pos_w = divmod(pixel_index, FW_EXTENDED)
+                    pad_name = f"{self.onnx_node.name}_pad_pixel_{pixel_index}"
+                    run = cpp_function(
+                        name=f"{pad_name}.run",
+                        return_type="void",
+                        arguments=function_args,
+                    )
+                    Pad = cpp_object(
+                        "StreamingPad", pad_name, template_args=pad_template_args
+                    )
+                    hls_kernels.append(
+                        HLSKernel.make_node(
+                            inputs=[input_stream],
+                            outputs=[output_stream],
+                            name=f"{pad_name}_hls",
+                            domain="nn2fpga.compiler.custom_op",
+                            original_op_type="StreamingPad",
+                            hls_object_name=pad_name,
+                            hls_tag=hls_tag,
+                            hls_variable_declarations=self.__get_variable_declaration(
+                                model
+                            ),
+                            hls_run_call=run.generate_call(
+                                [pos_h, pos_w, hls_tag], input_stream, output_stream
+                            ),
+                            hls_step_call="",
+                            hls_object_declaration=Pad.generate_declaration(),
+                        )
+                    )
+                    hls_tag += 1
+            else:
+                run = cpp_function(
+                    name=f"{self.onnx_node.name}_pad.run",
+                    return_type="void",
+                    arguments=function_args,
                 )
-            )
-            hls_tag += 1
+                run_call = run.generate_call([hls_tag], input_name, output_name)
+
+                step = cpp_function(
+                    name=f"{self.onnx_node.name}_pad.step",
+                    return_type="ActorStatus",
+                    arguments=function_args,
+                )
+                step_call = step.generate_call([], input_name, output_name)
+
+                Pad = cpp_object(
+                    "StreamingPad",
+                    f"{self.onnx_node.name}_pad",
+                    template_args=pad_template_args,
+                )
+
+                hls_kernels.append(
+                    HLSKernel.make_node(
+                        inputs=input_names,
+                        outputs=output_names,
+                        name=f"{self.onnx_node.name}_pad_hls",
+                        domain="nn2fpga.compiler.custom_op",
+                        original_op_type="StreamingPad",
+                        hls_object_name=f"{self.onnx_node.name}_pad",
+                        hls_tag=hls_tag,
+                        hls_variable_declarations=self.__get_variable_declaration(model),
+                        hls_run_call=run_call,
+                        hls_step_call=step_call,
+                        hls_object_declaration=Pad.generate_declaration(),
+                    )
+                )
+                hls_tag += 1
 
         return hls_kernels, [], fifos, hls_tag
 

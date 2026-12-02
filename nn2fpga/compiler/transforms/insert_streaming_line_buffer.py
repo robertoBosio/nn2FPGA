@@ -71,9 +71,16 @@ class InsertStreamingLineBuffer(Transformation):
                 except Exception:
                     pass
                 
-            # Create the StreamingLineBuffer node
+            linebuffer_op_type = (
+                "StreamingLineBuffer"
+                if model.get_metadata_prop("hls_backend") == "catapult"
+                else "StreamingCircularLineBuffer"
+            )
+
+            # Catapult uses the selector-based line-buffer network; Vitis uses
+            # the circular buffer implementation.
             streaming_line_buffer_node = helper.make_node(
-                op_type="StreamingCircularLineBuffer",
+                op_type=linebuffer_op_type,
                 domain="nn2fpga.compiler.custom_op",
                 inputs=[node.input[0]],
                 outputs=[f"{node.name}_window"],
