@@ -3,6 +3,7 @@ import base64
 import os
 import shutil
 import subprocess
+import warnings
 from nn2fpga.compiler.core.acceleratorpackage import AcceleratorPackage
 from nn2fpga.compiler.utils.axi import get_axi_word_count
 from nn2fpga.compiler.utils.board_util import read_board_info
@@ -82,15 +83,19 @@ def dump_tcl_script(
     return "\n".join(lines)
 
 
-def dump_catapult_cosim_tcl(top_name, frequency, work_dir, simulator) -> str:
-    """Generate the Catapult SCVerify flow used for RTL co-simulation."""
+def dump_catapult_cosim_tcl(top_name, frequency, work_dir) -> str:
+    """Generate a Catapult SCVerify-compatible RTL extraction flow.
+
+    The generated flow intentionally stops after RTL extraction. Running the
+    resulting SCVerify makefile requires an external RTL simulator, which is
+    not available in the supported container environment.
+    """
     include_dir = "/workspace/nn2FPGA/nn2fpga/hw/library/include"
     clock_period = f"{1e3 / int(frequency):.2f}"
     return "\n".join(
         [
             "project new",
             "flow package require /SCVerify",
-            f"flow package option set /SCVerify/USE_{simulator.upper()} true",
             "solution options set Input/CppStandard c++11",
             (
                 "solution options set Input/CompilerFlags "
@@ -111,11 +116,9 @@ def dump_catapult_cosim_tcl(top_name, frequency, work_dir, simulator) -> str:
             # Do not leave FIFO sizing to Catapult's global latency analysis.
             # The generated top is a graph of bottom-up streaming blocks.
             f"directive set /{top_name} -FIFO_DEPTH 2",
+            "go loops",
+            "go memories",
             "go extract",
-            (
-                "flow run /SCVerify/launch_make "
-                f"./scverify/Verify_rtl_v_{simulator}.mk {{}} SIMTOOL={simulator}"
-            ),
             "quit",
         ]
     )
@@ -342,6 +345,33 @@ def _catapult_tensor_types(port: dict) -> tuple[str, str]:
     )
 
 
+def _validate_catapult_ports(input_map, output_map, buffer_map, operation: str) -> list[dict]:
+    if buffer_map:
+        raise ValueError(f"Catapult {operation} does not support external memory buffers.")
+    ports = list(input_map.values()) + list(output_map.values())
+    for port in ports:
+        if port["mode"] != "axis":
+            raise ValueError(
+                f"Catapult {operation} supports only axis ports; "
+                f"{port['new_name']} uses {port['mode']}."
+            )
+    return ports
+
+
+def _catapult_kernel_function(
+    top_name: str, ports: list[dict], axi_bitwidth: int
+) -> cpp_function:
+    function = cpp_function(name=top_name, return_type="void", qualifiers=["extern"])
+    for port in ports:
+        function.add_argument(
+            cpp_variable(
+                port["new_name"],
+                f"ac_channel<AxisWord<{axi_bitwidth}>>&",
+            )
+        )
+    return function
+
+
 def generate_catapult_hls_driver(
     top_name,
     input_map,
@@ -350,15 +380,9 @@ def generate_catapult_hls_driver(
     axi_bitwidth,
 ) -> str:
     """Generate a native C++ testbench for Catapult AXIS-only simulation."""
-    if buffer_map:
-        raise ValueError("Catapult C simulation does not support external memory buffers.")
-    ports = list(input_map.values()) + list(output_map.values())
-    for port in ports:
-        if port["mode"] != "axis":
-            raise ValueError(
-                "Catapult C simulation supports only axis ports; "
-                f"{port['new_name']} uses {port['mode']}."
-            )
+    ports = _validate_catapult_ports(
+        input_map, output_map, buffer_map, "C simulation"
+    )
     cwr = NewCodeWriter()
     cwr.add_autogen_comment()
     cwr.include("ac_int.h")
@@ -369,45 +393,48 @@ def generate_catapult_hls_driver(
     cwr.include("iostream")
     cwr.include("vector")
 
-    port_args = ", ".join(
-        f"ac_channel<AxisWord<{axi_bitwidth}>>& {port['new_name']}" for port in ports
+    kernel_function = _catapult_kernel_function(top_name, ports, axi_bitwidth)
+    cwr.add_function_prototype(kernel_function)
+    main_function = cpp_function(
+        name="main",
+        return_type="int",
+        arguments=[cpp_variable("argc", "int"), cpp_variable("argv", "char**")],
     )
-    cwr.add_line(f"extern void {top_name}({port_args});")
-    cwr.add_line("")
-    cwr.add_line("int main(int argc, char** argv) {")
-    cwr.add_line(f"    if (argc != {len(ports) + 1}) {{")
-    cwr.add_line(
-        f'        std::cerr << "Expected {len(ports)} tensor paths, got " << argc - 1 << std::endl;'
+    main_function.add_code(f"if (argc != {len(ports) + 1}) {{")
+    main_function.add_code(
+        f'std::cerr << "Expected {len(ports)} tensor paths, got " << argc - 1 << std::endl;'
     )
-    cwr.add_line("        return 2;")
-    cwr.add_line("    }")
+    main_function.add_code("return 2;")
+    main_function.add_code("}")
 
     for port in ports:
-        cwr.add_line(
-            f"    ac_channel<AxisWord<{axi_bitwidth}>> {port['new_name']};"
+        channel = cpp_variable(
+            port["new_name"], f"ac_channel<AxisWord<{axi_bitwidth}>>"
         )
+        main_function.add_code(f"{channel.generate_declaration()};")
 
     for index, port in enumerate(input_map.values(), start=1):
         hls_type, cpp_type = _catapult_tensor_types(port)
-        cwr.add_line(
-            f"    npy_to_catapult_stream<{axi_bitwidth}, {hls_type}, {cpp_type}>"
+        main_function.add_code(
+            f"npy_to_catapult_stream<{axi_bitwidth}, {hls_type}, {cpp_type}>"
             f"(argv[{index}], {port['new_name']}, {_tensor_element_count(port['shape'])});"
         )
 
-    arguments = ", ".join(port["new_name"] for port in ports)
-    cwr.add_line(f"    {top_name}({arguments});")
+    main_function.add_code(
+        f"{kernel_function.generate_call([], *(port['new_name'] for port in ports))};"
+    )
 
     output_offset = len(input_map) + 1
     for index, port in enumerate(output_map.values(), start=output_offset):
         hls_type, cpp_type = _catapult_tensor_types(port)
         shape = "{" + ", ".join(str(dim) for dim in port["shape"]) + "}"
-        cwr.add_line(
-            f"    catapult_stream_to_npy<{axi_bitwidth}, {hls_type}, {cpp_type}>"
+        main_function.add_code(
+            f"catapult_stream_to_npy<{axi_bitwidth}, {hls_type}, {cpp_type}>"
             f"(argv[{index}], {port['new_name']}, {_tensor_element_count(port['shape'])}, {shape});"
         )
 
-    cwr.add_line("    return 0;")
-    cwr.add_line("}")
+    main_function.add_code("return 0;")
+    cwr.add_function_definition(main_function)
     return cwr.code
 
 
@@ -421,12 +448,10 @@ def generate_catapult_cosim_driver(
     expected_paths,
     actual_paths,
 ) -> str:
-    """Generate an SCVerify harness for a Catapult AXIS-only accelerator."""
-    if buffer_map:
-        raise ValueError("Catapult co-simulation does not support external memory buffers.")
-    ports = list(input_map.values()) + list(output_map.values())
-    if any(port["mode"] != "axis" for port in ports):
-        raise ValueError("Catapult co-simulation supports only axis ports.")
+    """Generate an SCVerify harness for Catapult RTL extraction."""
+    ports = _validate_catapult_ports(
+        input_map, output_map, buffer_map, "RTL extraction"
+    )
     if len(input_paths) != len(input_map) or (
         len(expected_paths) != len(output_map) or len(actual_paths) != len(output_map)
     ):
@@ -441,39 +466,89 @@ def generate_catapult_cosim_driver(
     cwr.include("catapult/utils/testbench_utils.hpp")
     cwr.include("vector")
 
-    port_args = ", ".join(
-        f"ac_channel<AxisWord<{axi_bitwidth}>>& {port['new_name']}" for port in ports
-    )
-    cwr.add_line(f"extern void {top_name}({port_args});")
+    kernel_function = _catapult_kernel_function(top_name, ports, axi_bitwidth)
+    cwr.add_function_prototype(kernel_function)
     cwr.add_line("")
     cwr.add_line("CCS_MAIN(int argc, char** argv) {")
+    cwr.indent()
     for port in ports:
-        cwr.add_line(f"    ac_channel<AxisWord<{axi_bitwidth}>> {port['new_name']};")
+        channel = cpp_variable(
+            port["new_name"], f"ac_channel<AxisWord<{axi_bitwidth}>>"
+        )
+        cwr.add_line(f"{channel.generate_declaration()};")
     for path, port in zip(input_paths, input_map.values()):
         hls_type, cpp_type = _catapult_tensor_types(port)
         cwr.add_line(
-            f"    npy_to_catapult_stream<{axi_bitwidth}, {hls_type}, {cpp_type}>"
+            f"npy_to_catapult_stream<{axi_bitwidth}, {hls_type}, {cpp_type}>"
             f"(\"{path}\", {port['new_name']}, {_tensor_element_count(port['shape'])});"
         )
-    cwr.add_line(f"    CCS_DESIGN({top_name})({', '.join(port['new_name'] for port in ports)});")
-    cwr.add_line("    bool passed = true;")
+    cwr.add_line(
+        f"CCS_DESIGN({top_name})({', '.join(port['new_name'] for port in ports)});"
+    )
+    passed = cpp_variable("passed", "bool")
+    cwr.add_line(f"{passed.generate_declaration()} = true;")
     for expected_path, actual_path, port in zip(
         expected_paths, actual_paths, output_map.values()
     ):
         hls_type, cpp_type = _catapult_tensor_types(port)
         shape = "{" + ", ".join(str(dim) for dim in port["shape"]) + "}"
         cwr.add_line(
-            f"    passed &= catapult_stream_to_npy_and_compare<{axi_bitwidth}, {hls_type}, {cpp_type}>"
+            f"passed &= catapult_stream_to_npy_and_compare<{axi_bitwidth}, {hls_type}, {cpp_type}>"
             f"(\"{actual_path}\", \"{expected_path}\", {port['new_name']}, "
             f"{_tensor_element_count(port['shape'])}, {shape});"
         )
-    cwr.add_line("    CCS_RETURN(passed ? 0 : 1);")
+    cwr.add_line("CCS_RETURN(passed ? 0 : 1);")
+    cwr.dedent()
     cwr.add_line("}")
     return cwr.code
 
 def make_build_dir(work_dir: str) -> None:
     """Create the working directory for the simulation."""
     os.makedirs(work_dir, exist_ok=True)
+
+
+def _run_catapult_csim(
+    work_dir: str,
+    ap: AcceleratorPackage,
+    axi_bitwidth: int,
+    catapult_home: str,
+    input_paths: list[str],
+    output_paths: list[str],
+) -> None:
+    """Build and execute the native Catapult C++ simulation driver."""
+    with open(f"{work_dir}/testbench.cpp", "w") as f:
+        f.write(
+            generate_catapult_hls_driver(
+                top_name=ap.top_name,
+                input_map=ap.input_map,
+                output_map=ap.output_map,
+                buffer_map=ap.buffer_map,
+                axi_bitwidth=axi_bitwidth,
+            )
+        )
+
+    executable = f"{work_dir}/csim"
+    csim_cxx = os.environ.get("NN2FPGA_CSIM_CXX", "/usr/bin/g++")
+    subprocess.run(
+        [
+            csim_cxx,
+            "-std=c++11",
+            "-DNN2FPGA_CATAPULT",
+            f"-I{catapult_home}/shared/include",
+            "-I/workspace/nn2FPGA/nn2fpga/hw/library/include",
+            "-I/workspace/nn2FPGA/deps/cnpy",
+            f"{work_dir}/kernel.cpp",
+            f"{work_dir}/testbench.cpp",
+            "/workspace/nn2FPGA/deps/cnpy/cnpy.cpp",
+            "-lz",
+            "-o",
+            executable,
+        ],
+        cwd=work_dir,
+        check=True,
+    )
+    subprocess.run([executable, *input_paths, *output_paths], cwd=work_dir, check=True)
+
 
 def simulate(accelerator_package_serialized: str, context: dict) -> dict:
 
@@ -483,15 +558,11 @@ def simulate(accelerator_package_serialized: str, context: dict) -> dict:
         raise ValueError(f"Unsupported HLS backend for simulation: {backend}")
     if backend == "catapult" and ap.simulation not in {"csim", "cosim"}:
         raise ValueError("Catapult simulation supports only 'csim' and 'cosim'.")
-    if backend == "catapult" and ap.simulation == "cosim":
-        raise NotImplementedError("Catapult RTL co-simulation is not supported.")
     work_dir = ap.work_dir
     simulation_type = ap.simulation
     work_dir = f"{os.path.abspath(work_dir)}/sim"
     make_build_dir(work_dir)
     internal_context = list()
-    input_list = list()
-    output_list = list()
 
     # Update the context with the input map
     input_map = ap.input_map
@@ -503,16 +574,12 @@ def simulate(accelerator_package_serialized: str, context: dict) -> dict:
             internal_context.append((new_name, np.frombuffer(base64.b64decode(value['value']), dtype=np.uint32).reshape(value['shape'])))
         else:
             raise ValueError(f"Input {old_name} not found in context and no default value provided.")
-    input_list.extend([value["new_name"] for value in input_map.values()])
-
     # Update the context with the output map
     output_map = ap.output_map
     for old_name, value in output_map.items():
         new_name = value["new_name"]
         if old_name in context:
             internal_context.append((new_name, context[old_name]))
-    output_list.extend([value["new_name"] for value in output_map.values()])
-
     # Save to file the internal context
     for tensor_name, tensor_data in internal_context:
         np.save(f"{work_dir}/{tensor_name}.npy", tensor_data)
@@ -569,46 +636,18 @@ def simulate(accelerator_package_serialized: str, context: dict) -> dict:
         input_paths = [
             f"{work_dir}/{value['new_name']}.npy" for value in input_map.values()
         ]
-        if simulation_type == "csim":
-            with open(f"{work_dir}/testbench.cpp", "w") as f:
-                f.write(generate_catapult_hls_driver(
-                    top_name=ap.top_name,
-                    input_map=ap.input_map,
-                    output_map=ap.output_map,
-                    buffer_map=ap.buffer_map,
-                    axi_bitwidth=int(board_info["axi_bitwidth"]),
-                ))
-
-            executable = f"{work_dir}/csim"
-            subprocess.run(
-                [
-                    "g++",
-                    "-std=c++11",
-                    "-DNN2FPGA_CATAPULT",
-                    f"-I{catapult_home}/shared/include",
-                    "-I/workspace/nn2FPGA/nn2fpga/hw/library/include",
-                    "-I/workspace/nn2FPGA/deps/cnpy",
-                    f"{work_dir}/kernel.cpp",
-                    f"{work_dir}/testbench.cpp",
-                    "/workspace/nn2FPGA/deps/cnpy/cnpy.cpp",
-                    "-lz",
-                    "-o",
-                    executable,
-                ],
-                cwd=work_dir,
-                check=True,
-            )
-            output_paths = [
-                f"{work_dir}/{value['new_name']}.npy"
-                for value in output_map.values()
-            ]
-            subprocess.run(
-                [executable, *input_paths, *output_paths], cwd=work_dir, check=True
-            )
-        else:
-            simulator = os.environ.get("SCVERIFY_SIMULATOR", "ncsim")
-            if simulator not in {"msim", "ncsim", "vcs"}:
-                raise ValueError("SCVERIFY_SIMULATOR must be one of: msim, ncsim, vcs")
+        output_paths = [
+            f"{work_dir}/{value['new_name']}.npy" for value in output_map.values()
+        ]
+        _run_catapult_csim(
+            work_dir,
+            ap,
+            int(board_info["axi_bitwidth"]),
+            catapult_home,
+            input_paths,
+            output_paths,
+        )
+        if simulation_type == "cosim":
             expected_paths = []
             actual_paths = []
             for value in output_map.values():
@@ -616,14 +655,13 @@ def simulate(accelerator_package_serialized: str, context: dict) -> dict:
                 source_path = output_artifact_paths[output_name]
                 if not os.path.exists(source_path):
                     raise FileNotFoundError(
-                        f"Expected output {output_name} is required for Catapult co-simulation."
+                        f"Expected output {output_name} is required for Catapult RTL extraction."
                     )
                 expected_path = f"{work_dir}/expected_{output_name}.npy"
                 actual_path = f"{work_dir}/actual_{output_name}.npy"
                 shutil.copyfile(source_path, expected_path)
                 expected_paths.append(expected_path)
                 actual_paths.append(actual_path)
-                output_artifact_paths[output_name] = actual_path
             with open(f"{work_dir}/testbench.cpp", "w") as f:
                 f.write(generate_catapult_cosim_driver(
                     top_name=ap.top_name,
@@ -644,7 +682,6 @@ def simulate(accelerator_package_serialized: str, context: dict) -> dict:
                     top_name=ap.top_name,
                     frequency=ap.frequency,
                     work_dir=work_dir,
-                    simulator=simulator,
                 ))
             subprocess.run(
                 [
@@ -657,6 +694,11 @@ def simulate(accelerator_package_serialized: str, context: dict) -> dict:
                 ],
                 cwd=work_dir,
                 check=True,
+            )
+            warnings.warn(
+                "Catapult RTL was generated after C simulation; RTL co-simulation was not run because no supported simulator is available.",
+                RuntimeWarning,
+                stacklevel=2,
             )
 
     # Read the output files and update the context

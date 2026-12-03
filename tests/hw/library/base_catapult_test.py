@@ -17,6 +17,14 @@ class BaseCatapultTest(ABC):
     def unit_filename(self) -> str:
         ...
 
+    def post_assembly_directives(self) -> list[str]:
+        """Return Catapult directives emitted after assembly and before extract."""
+        return []
+
+    def post_loop_directives(self) -> list[str]:
+        """Return Catapult directives emitted after loop transformations."""
+        return []
+
     def generate_hls_script(
         self, workdir: str, verify: bool = False, simulator: str = "ncsim"
     ) -> str:
@@ -50,6 +58,10 @@ class BaseCatapultTest(ABC):
             "go assembly",
             "directive set /wrap_run/core/main -PIPELINE_INIT_INTERVAL 1",
             "directive set /wrap_run/core/main -PIPELINE_STALL_MODE bubble",
+            *self.post_assembly_directives(),
+            "go loops",
+            *self.post_loop_directives(),
+            "go memories",
             "go extract",
         ]
         if verify:
@@ -81,6 +93,7 @@ class BaseCatapultTest(ABC):
         simulator = os.environ.get("SCVERIFY_SIMULATOR", "ncsim")
         if "cosim" in steps and simulator not in {"msim", "ncsim", "vcs"}:
             raise ValueError("SCVERIFY_SIMULATOR must be one of: msim, ncsim, vcs")
+        self._hls_config = config_dict
         config_path = os.path.join(workdir, "test_config.hpp")
         tcl_path = os.path.join(workdir, "script.tcl")
 

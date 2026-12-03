@@ -284,6 +284,23 @@ class TestCatapultStreamingCircularLineBuffer(
 ):
     backend = "catapult"
 
+    def post_loop_directives(self):
+        config = self._hls_config
+        # Catapult flattens TWord into CH_PAR scalar elements. Vitis fully
+        # partitions those elements too, so one block is one scalar channel's
+        # circular delay line.
+        bank_size = (
+            (config["IN_WIDTH"] + config["PAD_L"] + config["PAD_R"])
+            // config["W_PAR"]
+            * (config["IN_CH"] // config["CH_PAR"])
+        )
+        return [
+            "directive set /wrap_run/*/core/rowbuf._M_elems:rsc -match glob "
+            f"-BLOCK_SIZE {bank_size}",
+            "directive set /wrap_run/*/core/rowbuf._M_elems:rsc -match glob "
+            "-MAP_TO_MODULE Xilinx_RAMS.DIST_1R1W_RBW",
+        ]
+
     @property
     def unit_filename(self):
         return "StreamingCircularLineBuffer"
